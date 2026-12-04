@@ -14,8 +14,17 @@ import {
   getAttendanceHistory,
 } from "../services/attendanceService.js";
 
+import {
+  DeviceError,
+  getCurrentDeviceStatus,
+} from "../services/deviceService.js";
+
+import {
+  setDeviceCookie,
+} from "../utils/deviceToken.js";
+
 // ========================================
-// HÀM XÁC THỰC DÙNG CHUNG
+// HÀM XÁC THỰC GPS VÀ MẠNG
 // ========================================
 
 const validateAttendance = async (req) => {
@@ -45,14 +54,19 @@ const validateAttendance = async (req) => {
 
   let message;
 
-  if (!locationResult.isVerified &&
-      !networkResult.isVerified) {
+  if (
+    !locationResult.isVerified &&
+    !networkResult.isVerified
+  ) {
     message =
       "Vị trí và kết nối mạng chưa đáp ứng điều kiện chấm công.";
+
   } else if (!locationResult.isVerified) {
     message = locationResult.message;
+
   } else if (!networkResult.isVerified) {
     message = networkResult.message;
+
   } else {
     message =
       "Đã xác thực vị trí và mạng ROOTS.";
@@ -72,12 +86,15 @@ const validateAttendance = async (req) => {
       authentication: true,
       location: locationResult.isVerified,
       network: networkResult.isVerified,
+      device: false,
       isEligible,
     },
 
-    locationVerified: locationResult.isVerified,
+    locationVerified:
+      locationResult.isVerified,
 
-    serverTime: new Date().toISOString(),
+    serverTime:
+      new Date().toISOString(),
 
     attendanceRecorded: false,
   };
@@ -98,56 +115,219 @@ const formatAttendance = (record) => {
       checkOutTime: null,
       totalMinutes: null,
       totalHours: null,
+      checkInDeviceId: null,
+      checkOutDeviceId: null,
     };
   }
 
   return {
-    attendanceId: record.AttendanceId,
+    attendanceId:
+      record.AttendanceId,
 
     status: record.CheckOutAt
       ? "completed"
       : "checked_in",
 
-    isCheckedIn: !record.CheckOutAt,
+    isCheckedIn:
+      !record.CheckOutAt,
 
-    workDate: record.WorkDate,
+    workDate:
+      record.WorkDate,
 
-    checkInTime: record.CheckInAt,
+    checkInTime:
+      record.CheckInAt,
 
-    checkOutTime: record.CheckOutAt,
+    checkOutTime:
+      record.CheckOutAt,
 
-    totalMinutes: record.TotalMinutes == null
-      ? null
-      : Number(record.TotalMinutes),
+    totalMinutes:
+      record.TotalMinutes == null
+        ? null
+        : Number(record.TotalMinutes),
 
-    totalHours: record.TotalMinutes == null
-      ? null
-      : Number(record.TotalMinutes) / 60,
+    totalHours:
+      record.TotalMinutes == null
+        ? null
+        : Number(record.TotalMinutes) / 60,
+
+    checkInDeviceId:
+      record.CheckInDeviceId ?? null,
+
+    checkOutDeviceId:
+      record.CheckOutDeviceId ?? null,
   };
+};
+
+// ========================================
+// CHUẨN HÓA THIẾT BỊ HỢP LỆ
+// ========================================
+
+const formatVerifiedDevice = (result) => {
+  return {
+    isVerified: true,
+
+    code: result.isNewDevice
+      ? "DEVICE_REGISTERED"
+      : "DEVICE_VERIFIED",
+
+    deviceId:
+      result.device.DeviceId,
+
+    deviceName:
+      result.device.DeviceName,
+
+    status: "active",
+
+    isNewDevice:
+      result.isNewDevice,
+
+    message: result.isNewDevice
+      ? "Đăng ký thiết bị thành công."
+      : "Thiết bị chấm công hợp lệ.",
+  };
+};
+
+// ========================================
+// XỬ LÝ LỖI THIẾT BỊ
+// ========================================
+
+const handleDeviceError = (
+  res,
+  error,
+  verification
+) => {
+  // Lỗi nghiệp vụ Attendance, không phải
+  // lỗi xác thực thiết bị.
+  if (error.code === "ATTENDANCE_NOT_OPEN") {
+    return res.status(409).json({
+      code: error.code,
+      message: error.message,
+      attendanceRecorded: false,
+    });
+  }
+
+  return res.status(error.status || 403).json({
+    ...verification,
+
+    code: error.code,
+
+    message: error.message,
+
+    device: {
+      isVerified: false,
+      code: error.code,
+      message: error.message,
+    },
+
+    verification: {
+      ...verification?.verification,
+
+      device: false,
+
+      isEligible: false,
+    },
+
+    attendanceRecorded: false,
+  });
 };
 
 // ========================================
 // KIỂM TRA ĐIỀU KIỆN CHẤM CÔNG
 // ========================================
 
-export const verifyAttendance = async (req, res) => {
+export const verifyAttendance = async (
+  req,
+  res
+) => {
   try {
     res.set("Cache-Control", "no-store");
 
-    const result = await validateAttendance(req);
+    const result =
+      await validateAttendance(req);
+
+    const device =
+      await getCurrentDeviceStatus(req);
+
+    const record =
+      await getAttendanceStatus(
+        req.user.userId
+      );
+
+    const attendance =
+      formatAttendance(record);
+
+    // Chỉ cho phép đăng ký lần đầu nếu
+    // người dùng đang ở trạng thái Check In.
+    const canRegisterFirstDevice =
+      device.canRegister === true &&
+      attendance.status === "not_checked_in";
+
+    const deviceEligible =
+      device.isVerified === true ||
+      canRegisterFirstDevice;
+
+    const isEligible =
+      result.verification.isEligible &&
+      deviceEligible &&
+      attendance.status !== "completed";
+
+    let message = result.message;
+
+    if (result.verification.isEligible) {
+      if (attendance.status === "completed") {
+        message =
+          "Bạn đã hoàn tất chấm công hôm nay.";
+
+      } else if (!deviceEligible) {
+        message =
+          attendance.isCheckedIn &&
+          device.canRegister
+            ? "Ca làm việc chưa có thiết bị đăng ký. Vui lòng liên hệ quản lý."
+            : device.message;
+
+      } else if (canRegisterFirstDevice) {
+        message =
+          "Thiết bị sẽ được đăng ký khi Check In thành công.";
+
+      } else {
+        message =
+          "Vị trí, kết nối mạng và thiết bị hợp lệ.";
+      }
+    }
 
     return res.status(200).json({
       ...result,
 
+      message,
+
+      device,
+
+      attendance,
+
+      verification: {
+        ...result.verification,
+
+        device: device.isVerified === true,
+
+        canRegisterFirstDevice,
+
+        isEligible,
+      },
+
       user: {
         userId: req.user.userId,
+
         username: req.user.username,
+
         role: req.user.role,
       },
     });
 
   } catch (error) {
-    console.error("Verify attendance error:", error);
+    console.error(
+      "Verify attendance error:",
+      error
+    );
 
     return res.status(500).json({
       message:
@@ -161,47 +341,111 @@ export const verifyAttendance = async (req, res) => {
 // ========================================
 
 export const checkIn = async (req, res) => {
+  let verification;
+
   try {
     res.set("Cache-Control", "no-store");
 
-    // Xác thực lại GPS và mạng tại Backend
-    const verification =
+    // 1. Xác thực GPS và mạng
+    verification =
       await validateAttendance(req);
 
-    if (!verification.verification.isEligible) {
-      return res.status(403).json(verification);
-    }
+    if (
+      !verification.verification.isEligible
+    ) {
+      return res.status(403).json({
+        ...verification,
 
-    // Ghi dữ liệu vào SQL Server
-    const record = await createCheckIn({
-      userId: req.user.userId,
-      location: verification.location,
-      network: verification.network,
-    });
+        device: {
+          isVerified: false,
 
-    return res.status(201).json({
-      ...verification,
+          code: "DEVICE_NOT_CHECKED",
 
-      message: "Check In thành công.",
-
-      attendanceRecorded: true,
-
-      attendance: formatAttendance(record),
-    });
-
-  } catch (error) {
-    // SQL Server phát hiện trùng dữ liệu
-    if ([2601, 2627].includes(error.number)) {
-      return res.status(409).json({
-        message:
-          "Bạn đã Check In hôm nay hoặc còn ca làm việc chưa kết thúc.",
+          message:
+            "Chưa kiểm tra thiết bị.",
+        },
       });
     }
 
-    console.error("Check in error:", error);
+    // 2. Xác thực thiết bị và ghi nhận
+    // Check In trong cùng Transaction
+    const result = await createCheckIn({
+      req,
+
+      location:
+        verification.location,
+
+      network:
+        verification.network,
+    });
+
+    // 3. Chỉ lưu Cookie sau khi
+    // Database Transaction thành công
+    if (result.newToken) {
+      setDeviceCookie(
+        res,
+        result.newToken
+      );
+    }
+
+    const device =
+      formatVerifiedDevice(result);
+
+    // 4. Trả kết quả
+    return res.status(201).json({
+      ...verification,
+
+      message: result.isNewDevice
+        ? "Check In và đăng ký thiết bị thành công."
+        : "Check In thành công.",
+
+      device,
+
+      verification: {
+        ...verification.verification,
+
+        device: true,
+
+        isEligible: true,
+      },
+
+      attendanceRecorded: true,
+
+      attendance:
+        formatAttendance(result.record),
+    });
+
+  } catch (error) {
+
+    // Lỗi xác thực thiết bị
+    if (error instanceof DeviceError) {
+      return handleDeviceError(
+        res,
+        error,
+        verification
+      );
+    }
+
+    // SQL Server phát hiện trùng dữ liệu
+    if ([2601, 2627].includes(error.number)) {
+      return res.status(409).json({
+        code: "ATTENDANCE_ALREADY_EXISTS",
+
+        message:
+          "Bạn đã Check In hôm nay hoặc còn ca làm việc chưa kết thúc.",
+
+        attendanceRecorded: false,
+      });
+    }
+
+    console.error(
+      "Check in error:",
+      error
+    );
 
     return res.status(500).json({
-      message: "Không thể ghi nhận Check In.",
+      message:
+        "Không thể ghi nhận Check In.",
     });
   }
 };
@@ -211,10 +455,13 @@ export const checkIn = async (req, res) => {
 // ========================================
 
 export const checkOut = async (req, res) => {
+  let verification;
+
   try {
     res.set("Cache-Control", "no-store");
 
-    const { attendanceId } = req.body ?? {};
+    const { attendanceId } =
+      req.body ?? {};
 
     if (
       !Number.isSafeInteger(attendanceId) ||
@@ -222,48 +469,90 @@ export const checkOut = async (req, res) => {
       attendanceId > 2147483647
     ) {
       return res.status(400).json({
-        message: "Bản ghi chấm công không hợp lệ.",
+        message:
+          "Bản ghi chấm công không hợp lệ.",
       });
     }
 
-    // Xác thực lại GPS và mạng tại Backend
-    const verification =
+    // 1. Xác thực GPS và mạng
+    verification =
       await validateAttendance(req);
 
-    if (!verification.verification.isEligible) {
-      return res.status(403).json(verification);
-    }
+    if (
+      !verification.verification.isEligible
+    ) {
+      return res.status(403).json({
+        ...verification,
 
-    // Cập nhật giờ ra
-    const record = await createCheckOut({
-      userId: req.user.userId,
-      attendanceId,
-      location: verification.location,
-      network: verification.network,
-    });
+        device: {
+          isVerified: false,
 
-    if (!record) {
-      return res.status(409).json({
-        message:
-          "Không tìm thấy ca đang làm việc hoặc ca đã Check Out.",
+          code: "DEVICE_NOT_CHECKED",
+
+          message:
+            "Chưa kiểm tra thiết bị.",
+        },
       });
     }
 
+    // 2. Xác thực thiết bị và Check Out
+    const result = await createCheckOut({
+      req,
+
+      attendanceId,
+
+      location:
+        verification.location,
+
+      network:
+        verification.network,
+    });
+
+    const device =
+      formatVerifiedDevice(result);
+
+    // 3. Trả kết quả
     return res.status(200).json({
       ...verification,
 
-      message: "Check Out thành công.",
+      message:
+        "Check Out thành công.",
+
+      device,
+
+      verification: {
+        ...verification.verification,
+
+        device: true,
+
+        isEligible: true,
+      },
 
       attendanceRecorded: true,
 
-      attendance: formatAttendance(record),
+      attendance:
+        formatAttendance(result.record),
     });
 
   } catch (error) {
-    console.error("Check out error:", error);
+
+    // Lỗi thiết bị hoặc trạng thái ca
+    if (error instanceof DeviceError) {
+      return handleDeviceError(
+        res,
+        error,
+        verification
+      );
+    }
+
+    console.error(
+      "Check out error:",
+      error
+    );
 
     return res.status(500).json({
-      message: "Không thể ghi nhận Check Out.",
+      message:
+        "Không thể ghi nhận Check Out.",
     });
   }
 };
@@ -272,23 +561,37 @@ export const checkOut = async (req, res) => {
 // TRẠNG THÁI CHẤM CÔNG
 // ========================================
 
-export const getStatus = async (req, res) => {
+export const getStatus = async (
+  req,
+  res
+) => {
   try {
     res.set("Cache-Control", "no-store");
 
-    const record = await getAttendanceStatus(
-      req.user.userId
-    );
+    const record =
+      await getAttendanceStatus(
+        req.user.userId
+      );
+
+    const device =
+      await getCurrentDeviceStatus(req);
 
     return res.status(200).json({
-      attendance: formatAttendance(record),
+      attendance:
+        formatAttendance(record),
+
+      device,
     });
 
   } catch (error) {
-    console.error("Attendance status error:", error);
+    console.error(
+      "Attendance status error:",
+      error
+    );
 
     return res.status(500).json({
-      message: "Không thể lấy trạng thái chấm công.",
+      message:
+        "Không thể lấy trạng thái chấm công.",
     });
   }
 };
@@ -297,23 +600,32 @@ export const getStatus = async (req, res) => {
 // LỊCH SỬ CHẤM CÔNG
 // ========================================
 
-export const getHistory = async (req, res) => {
+export const getHistory = async (
+  req,
+  res
+) => {
   try {
     res.set("Cache-Control", "no-store");
 
-    const records = await getAttendanceHistory(
-      req.user.userId
-    );
+    const records =
+      await getAttendanceHistory(
+        req.user.userId
+      );
 
     return res.status(200).json({
-      records: records.map(formatAttendance),
+      records:
+        records.map(formatAttendance),
     });
 
   } catch (error) {
-    console.error("Attendance history error:", error);
+    console.error(
+      "Attendance history error:",
+      error
+    );
 
     return res.status(500).json({
-      message: "Không thể lấy lịch sử chấm công.",
+      message:
+        "Không thể lấy lịch sử chấm công.",
     });
   }
 };

@@ -1,24 +1,75 @@
 use StoreAttendance;
 
-DECLARE @CheckInAt DATETIME2(3) =
-    '2026-11-27 08:00:00';
-
-DECLARE @CheckOutAt DATETIME2(3) =
-    '2026-11-27 17:30:00';
-
 SELECT
-    @CheckInAt AS CheckInAt,
+    DeviceId,
+    UserId,
+    DeviceName,
+    Browser,
+    OperatingSystem,
+    Status,
+    RegisteredAt,
+    LastUsedAt
+FROM dbo.UserDevices
+ORDER BY DeviceId DESC;
+SET XACT_ABORT ON;
 
-    @CheckOutAt AS CheckOutAt,
+BEGIN TRANSACTION;
 
-    DATEDIFF_BIG(
-        SECOND,
-        @CheckInAt,
-        @CheckOutAt
-    ) / 60.0 AS TotalMinutes,
+-- Add Check In Device
 
-    DATEDIFF_BIG(
-        SECOND,
-        @CheckInAt,
-        @CheckOutAt
-    ) / 3600.0 AS TotalHours;
+IF COL_LENGTH(
+    'dbo.AttendanceRecords',
+    'CheckInDeviceId'
+) IS NULL
+BEGIN
+    ALTER TABLE dbo.AttendanceRecords
+    ADD CheckInDeviceId INT NULL;
+END;
+
+-- Add Check Out Device
+
+IF COL_LENGTH(
+    'dbo.AttendanceRecords',
+    'CheckOutDeviceId'
+) IS NULL
+BEGIN
+    ALTER TABLE dbo.AttendanceRecords
+    ADD CheckOutDeviceId INT NULL;
+END;
+
+-- Foreign Key: Check In Device
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.foreign_keys
+    WHERE name = 'FK_Attendance_CheckInDevice'
+      AND parent_object_id =
+          OBJECT_ID('dbo.AttendanceRecords')
+)
+BEGIN
+    ALTER TABLE dbo.AttendanceRecords
+    ADD CONSTRAINT FK_Attendance_CheckInDevice
+        FOREIGN KEY (UserId, CheckInDeviceId)
+        REFERENCES dbo.UserDevices(UserId, DeviceId);
+END;
+
+-- Foreign Key: Check Out Device
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.foreign_keys
+    WHERE name = 'FK_Attendance_CheckOutDevice'
+      AND parent_object_id =
+          OBJECT_ID('dbo.AttendanceRecords')
+)
+BEGIN
+    ALTER TABLE dbo.AttendanceRecords
+    ADD CONSTRAINT FK_Attendance_CheckOutDevice
+        FOREIGN KEY (UserId, CheckOutDeviceId)
+        REFERENCES dbo.UserDevices(UserId, DeviceId);
+END;
+
+COMMIT TRANSACTION;
+
+PRINT 'AttendanceRecords updated successfully.';
+

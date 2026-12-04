@@ -90,6 +90,19 @@ function DashboardPage({ user, onLogout }) {
   const [networkData, setNetworkData] =
     useState(null);
 
+  const [device, setDevice] = useState(null);
+
+  const canUseDevice =
+    device?.isVerified === true ||
+    (device?.canRegister === true &&
+      attendance.status === "not_checked_in");
+
+  const deviceBlockedReason = canUseDevice
+    ? ""
+    : device?.canRegister && attendance.status === "checked_in"
+      ? "Ca đang mở chưa có thiết bị được cấp phép. Vui lòng liên hệ quản lý."
+      : device?.message || "Chưa xác định được thiết bị. Vui lòng cập nhật dữ liệu.";
+
   const [attendanceError, setAttendanceError] =
     useState("");
 
@@ -127,6 +140,8 @@ const lastCheckedDate = useRef(
           statusResult.attendance ||
           EMPTY_ATTENDANCE
         );
+
+        setDevice(statusResult.device ?? null);
 
         setRecords(
           historyResult.records || []
@@ -255,6 +270,11 @@ useEffect(() => {
 
     setInitialLoading(true);
     setDataError("");
+    setNotice("");
+    setAttendanceError("");
+    setLocationData(null);
+    setNetworkData(null);
+    setAttendanceRecorded(false);
     setReloadKey((previous) => previous + 1);
   };
 
@@ -267,7 +287,8 @@ useEffect(() => {
       requestInProgress.current ||
       initialLoading ||
       dataError ||
-      attendance.status === "completed"
+      attendance.status === "completed" ||
+      !canUseDevice
     ) {
       return;
     }
@@ -322,6 +343,7 @@ useEffect(() => {
       // 3. Cập nhật thông tin xác thực
       setLocationData(result.location);
       setNetworkData(result.network);
+      setDevice(result.device ?? null);
 
       // 4. Cập nhật trạng thái chấm công
       setAttendance(result.attendance);
@@ -361,6 +383,13 @@ useEffect(() => {
 
       if (error.data?.network) {
         setNetworkData(error.data.network);
+      }
+
+      // DEVICE_NOT_CHECKED chỉ có nghĩa GPS/IP chưa đạt;
+      // không được ghi đè trạng thái thiết bị đã biết.
+      if (error.data?.device &&
+          error.data.device.code !== "DEVICE_NOT_CHECKED") {
+        setDevice(error.data.device);
       }
 
       if (error.status === 401) {
@@ -480,6 +509,8 @@ useEffect(() => {
               <AttendanceButton
                 isCheckedIn={attendance.isCheckedIn}
                 loading={attendanceLoading}
+                disabled={!canUseDevice}
+                disabledReason={deviceBlockedReason}
                 onAttendance={handleAttendance}
               />
             )}
@@ -490,6 +521,7 @@ useEffect(() => {
               status={attendanceStatus}
               location={locationData}
               network={networkData}
+              device={device}
               error={attendanceError}
               attendanceRecorded={attendanceRecorded}
             />
